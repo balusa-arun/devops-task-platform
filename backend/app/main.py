@@ -1,26 +1,34 @@
+from datetime import datetime, timezone
+from typing import Literal, Optional
+from uuid import uuid4
+import logging
+
+from botocore.exceptions import ClientError, BotoCoreError
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from typing import Optional, Literal
-from uuid import uuid4
-from datetime import datetime, timezone
 
+from app.database import table
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="DevOps Task Management API",
-    description="Task Management Application",
-    version="1.0.0"
+    description="FastAPI with Amazon DynamoDB",
+    version="2.0.0"
 )
 
-
-# -------------------------
-# Task Model
-# -------------------------
 
 class TaskCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = None
-    status: Literal["Pending", "In Progress", "Completed"] = "Pending"
-    priority: Literal["Low", "Medium", "High"] = "Medium"
+    status: Literal[
+        "Pending", "In Progress", "Completed"
+    ] = "Pending"
+    priority: Literal[
+        "Low", "Medium", "High"
+    ] = "Medium"
 
 
 class Task(TaskCreate):
@@ -28,13 +36,13 @@ class Task(TaskCreate):
     created_at: datetime
 
 
-# Temporary database
-tasks: dict[str, Task] = {}
+def database_error(error):
+    logger.error("DynamoDB operation failed: %s", error)
+    raise HTTPException(
+        status_code=503,
+        detail="Database operation failed"
+    )
 
-
-# -------------------------
-# Health Check
-# -------------------------
 
 @app.get("/health")
 def health_check():
@@ -44,124 +52,170 @@ def health_check():
     }
 
 
-# -------------------------
-# Create Task
-# -------------------------
-
 @app.post("/tasks", response_model=Task, status_code=201)
 def create_task(task: TaskCreate):
 
-    task_id = str(uuid4())
+    task_data = {
+        **task.model_dump(),
+        "id": str(uuid4()),
+        "created_at": datetime.now(
+            timezone.utc
+        ).isoformat()
+    }
 
-    new_task = Task(
-        id=task_id,
-        created_at=datetime.now(timezone.utc),
-        **task.model_dump()
-    )
+    try:
+        table.put_item(
+            Item=task_data,
+            ConditionExpression="attribute_not_exists(id)"
+        )
 
-    tasks[task_id] = new_task
+    except (ClientError, BotoCoreError) as error:
+        database_error(error)
 
-    return new_task
+    return task_data
 
-
-# -------------------------
-# Get All Tasks
-# -------------------------
 
 @app.get("/tasks", response_model=list[Task])
 def get_tasks():
 
-    return list(tasks.values())
+    try:
+        items = []
 
+        response = table.scan(
+            ConsistentRead=True
+        )
 
-# -------------------------
-# Task Statistics
-# -------------------------
+        items.extend(response.get("Items", []))
+
+        while "LastEvaluatedKey" in response:
+            response = table.scan(
+                ExclusiveStartKey=response["LastEvaluatedKey"],
+                ConsistentRead=True
+            )
+
+            items.extend(response.get("Items", []))
+
+        return items
+
+    except (ClientError, BotoCoreError) as error:
+        database_error(error)
+
 
 @app.get("/tasks/stats")
 def task_statistics():
 
-    total = len(tasks)
-
-    completed = sum(
-        1 for task in tasks.values()
-        if task.status == "Completed"
-    )
-
-    pending = sum(
-        1 for task in tasks.values()
-        if task.status == "Pending"
-    )
-
-    in_progress = sum(
-        1 for task in tasks.values()
-        if task.status == "In Progress"
-    )
+    tasks = get_tasks()
 
     return {
-        "total": total,
-        "completed": completed,
-        "pending": pending,
-        "in_progress": in_progress
+        "total": len(tasks),
+
+        "completed": sum(
+            task.get("status") == "Completed"
+            for task in tasks
+        ),
+
+        "pending": sum(
+            task.get("status") == "Pending"
+            for task in tasks
+        ),
+
+        "in_progress": sum(
+            task.get("status") == "In Progress"
+            for task in tasks
+        )
     }
 
-
-# -------------------------
-# Get Task By ID
-# -------------------------
 
 @app.get("/tasks/{task_id}", response_model=Task)
 def get_task(task_id: str):
 
-    if task_id not in tasks:
+    try:
+        response = table.get_item(
+            Key={"id": task_id},
+            ConsistentRead=True
+        )
+
+    except (ClientError, BotoCoreError) as error:
+        database_error(error)
+
+    item = response.get("Item")
+
+    if not item:
         raise HTTPException(
             status_code=404,
             detail="Task not found"
         )
 
-    return tasks[task_id]
+    return item
 
-
-# -------------------------
-# Update Task
-# -------------------------
 
 @app.put("/tasks/{task_id}", response_model=Task)
 def update_task(task_id: str, task: TaskCreate):
 
-    if task_id not in tasks:
-        raise HTTPException(
-            status_code=404,
-            detail="Task not found"
+    try:
+        response = table.update_item(
+            Key={"id": task_id},
+
+            UpdateExpression=(
+                "SET title = :title, "
+                "description = :description, "
+                "#task_status = :status, "
+                "priority = :priority"
+            ),
+
+            ConditionExpression="attribute_exists(id)",
+
+            ExpressionAttributeNames={
+                "#task_status": "status"
+            },
+
+            ExpressionAttributeValues={
+                ":title": task.title,
+                ":description": task.description,
+                ":status": task.status,
+                ":priority": task.priority
+            },
+
+            ReturnValues="ALL_NEW"
         )
 
-    existing_task = tasks[task_id]
+    except ClientError as error:
+        if error.response["Error"]["Code"] == \
+                "ConditionalCheckFailedException":
+            raise HTTPException(
+                status_code=404,
+                detail="Task not found"
+            )
 
-    updated_task = Task(
-        id=task_id,
-        created_at=existing_task.created_at,
-        **task.model_dump()
-    )
+        database_error(error)
 
-    tasks[task_id] = updated_task
+    except BotoCoreError as error:
+        database_error(error)
 
-    return updated_task
+    return response["Attributes"]
 
-
-# -------------------------
-# Delete Task
-# -------------------------
 
 @app.delete("/tasks/{task_id}")
 def delete_task(task_id: str):
 
-    if task_id not in tasks:
-        raise HTTPException(
-            status_code=404,
-            detail="Task not found"
+    try:
+        table.delete_item(
+            Key={"id": task_id},
+            ConditionExpression="attribute_exists(id)"
         )
 
-    del tasks[task_id]
+    except ClientError as error:
+        if error.response["Error"]["Code"] == \
+                "ConditionalCheckFailedException":
+            raise HTTPException(
+                status_code=404,
+                detail="Task not found"
+            )
+
+        database_error(error)
+
+    except BotoCoreError as error:
+        database_error(error)
 
     return {
         "message": "Task deleted successfully"
