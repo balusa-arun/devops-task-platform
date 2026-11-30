@@ -43,3 +43,11 @@ module "iam" {
 
   dynamodb_table_arn = data.aws_dynamodb_table.tasks.arn
 }
+
+module "ecs" {
+  source = "../../modules/ecs"
+
+  project_name = var.project_name
+  environment  = var.environment
+  aws_region   = var.aws_region
+}
