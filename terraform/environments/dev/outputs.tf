@@ -17,3 +17,13 @@ output "dynamodb_table_arn" {
   description = "Existing DynamoDB table ARN"
   value       = data.aws_dynamodb_table.tasks.arn
 }
+
+output "ecs_execution_role_arn" {
+  description = "ECS execution role ARN"
+  value       = module.iam.ecs_execution_role_arn
+}
+
+output "backend_task_role_arn" {
+  description = "Backend task role ARN"
+  value       = module.iam.backend_task_role_arn
+}

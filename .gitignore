@@ -1,9 +1,21 @@
-.venv/
-__pycache__/
-*.pyc
-.env
-node_modules/
-dist/
-.terraform/
+# Terraform
+**/.terraform/*
 *.tfstate
 *.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+
+# AWS credentials
+.env
+.env.*
+*.pem
+
+# Python dependencies
+.venv/
+__pycache__/
+backend/wheels/
+
+# Frontend dependencies
+node_modules/
+dist/
