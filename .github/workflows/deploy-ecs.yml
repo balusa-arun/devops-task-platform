@@ -32,7 +32,7 @@ env:
 
   # Create this Actions repository variable with the ALB hostname only,
   # for example: devops-task-platform-dev-alb-123456.ap-south-1.elb.amazonaws.com
-  ALB_DNS: ${{ vars.ALB_DNS }}
+  ALB_DNS: ${{ secrets.ALB_DNS }}
 
 jobs:
   test-build-deploy:
