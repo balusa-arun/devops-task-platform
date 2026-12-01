@@ -28,3 +28,6 @@ resource "aws_cloudwatch_log_group" "backend" {
     Name = "${var.project_name}-${var.environment}-backend-logs"
   }
 }
+
+
+

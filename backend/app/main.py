@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Literal, Optional
 from uuid import uuid4
+#from fastapi.routing import APIRoute
 import logging
 
 from botocore.exceptions import ClientError, BotoCoreError
@@ -44,7 +45,7 @@ def database_error(error):
     )
 
 
-@app.get("/health")
+@app.get("/api/health")
 def health_check():
     return {
         "status": "healthy",
@@ -52,7 +53,7 @@ def health_check():
     }
 
 
-@app.post("/tasks", response_model=Task, status_code=201)
+@app.post("/api/tasks", response_model=Task, status_code=201)
 def create_task(task: TaskCreate):
 
     task_data = {
@@ -75,7 +76,7 @@ def create_task(task: TaskCreate):
     return task_data
 
 
-@app.get("/tasks", response_model=list[Task])
+@app.get("/api/tasks", response_model=list[Task])
 def get_tasks():
 
     try:
@@ -101,7 +102,7 @@ def get_tasks():
         database_error(error)
 
 
-@app.get("/tasks/stats")
+@app.get("/api/tasks/stats")
 def task_statistics():
 
     tasks = get_tasks()
@@ -126,7 +127,7 @@ def task_statistics():
     }
 
 
-@app.get("/tasks/{task_id}", response_model=Task)
+@app.get("/api/tasks/{task_id}", response_model=Task)
 def get_task(task_id: str):
 
     try:
@@ -149,7 +150,7 @@ def get_task(task_id: str):
     return item
 
 
-@app.put("/tasks/{task_id}", response_model=Task)
+@app.put("/api/tasks/{task_id}", response_model=Task)
 def update_task(task_id: str, task: TaskCreate):
 
     try:
@@ -195,7 +196,7 @@ def update_task(task_id: str, task: TaskCreate):
     return response["Attributes"]
 
 
-@app.delete("/tasks/{task_id}")
+@app.delete("/api/tasks/{task_id}")
 def delete_task(task_id: str):
 
     try:
