@@ -1,0 +1,314 @@
+name: Deploy application to Amazon ECS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/deploy-ecs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-ecs-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE_ARN: arn:aws:iam::400714277542:role/devops-task-platform-github-actions-role
+  ECS_CLUSTER: devops-task-platform-dev-cluster
+  FRONTEND_ECS_SERVICE: devops-task-platform-dev-frontend-service
+  BACKEND_ECS_SERVICE: devops-task-platform-dev-backend-service
+  FRONTEND_CONTAINER_NAME: frontend
+  BACKEND_CONTAINER_NAME: backend
+
+  FRONTEND_ECR_REPOSITORY: devops-task-platform-dev-frontend
+  BACKEND_ECR_REPOSITORY: devops-task-platform-dev-backend
+
+  # Create this Actions repository variable with the ALB hostname only,
+  # for example: devops-task-platform-dev-alb-123456.ap-south-1.elb.amazonaws.com
+  ALB_DNS: ${{ vars.ALB_DNS }}
+
+jobs:
+  test-build-deploy:
+    name: Test, build, and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Detect backend Python version
+        id: backend-python
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(
+            grep -im1 -E '^FROM .*python:[0-9]+\.[0-9]+' backend/Dockerfile \
+              | sed -E 's/.*python:([0-9]+\.[0-9]+).*/\1/' \
+              || true
+          )"
+          echo "version=${version:-3.12}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.backend-python.outputs.version }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Test backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+          python -m pip install pytest
+
+          if find backend -type f \( -name "test_*.py" -o -name "*_test.py" \) -print -quit | grep -q .; then
+            python -m pytest backend
+          else
+            echo "No backend test files were found; dependency installation completed successfully."
+          fi
+
+      - name: Prepare backend wheelhouse
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf backend/wheels
+          mkdir -p backend/wheels
+          python -m pip download \
+            --requirement backend/requirements.txt \
+            --dest backend/wheels
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test and build frontend
+        shell: bash
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm ci
+
+          if node -e "const p=require('./package.json'); process.exit(p.scripts?.test ? 0 : 1)"; then
+            test_script="$(node -p "require('./package.json').scripts.test")"
+            if [[ "$test_script" == *vitest* ]]; then
+              npm test -- --run
+            elif [[ "$test_script" == *react-scripts* ]]; then
+              CI=true npm test -- --watchAll=false
+            else
+              CI=true npm test
+            fi
+          else
+            echo "No frontend test script is defined; continuing with the production build."
+          fi
+
+          npm run build
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-devops-task-platform
+
+      - name: Sign in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Define immutable image URIs
+        id: images
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          set -euo pipefail
+          FRONTEND_IMAGE="${ECR_REGISTRY}/${FRONTEND_ECR_REPOSITORY}:${GITHUB_SHA}"
+          BACKEND_IMAGE="${ECR_REGISTRY}/${BACKEND_ECR_REPOSITORY}:${GITHUB_SHA}"
+
+          echo "frontend=${FRONTEND_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "backend=${BACKEND_IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.images.outputs.backend }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.BACKEND_ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.images.outputs.frontend }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.FRONTEND_ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Register new ECS task definition revisions
+        id: task-definitions
+        shell: bash
+        env:
+          FRONTEND_IMAGE: ${{ steps.images.outputs.frontend }}
+          BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
+        run: |
+          set -euo pipefail
+
+          register_task_definition() {
+            local service_name="$1"
+            local container_name="$2"
+            local image_uri="$3"
+            local output_name="$4"
+
+            local current_task_definition
+            current_task_definition="$(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$service_name" \
+              --query 'services[0].taskDefinition' \
+              --output text)"
+
+            if [[ -z "$current_task_definition" || "$current_task_definition" == "None" ]]; then
+              echo "::error::Could not find the current task definition for ECS service $service_name."
+              return 1
+            fi
+
+            aws ecs describe-task-definition \
+              --task-definition "$current_task_definition" \
+              --output json \
+              | jq --arg container "$container_name" --arg image "$image_uri" '
+                  if any(.taskDefinition.containerDefinitions[]; .name == $container) then
+                    .taskDefinition
+                    | .containerDefinitions |= map(
+                        if .name == $container then .image = $image else . end
+                      )
+                    | del(
+                        .taskDefinitionArn,
+                        .revision,
+                        .status,
+                        .requiresAttributes,
+                        .compatibilities,
+                        .registeredAt,
+                        .registeredBy
+                      )
+                  else
+                    error("Container " + $container + " was not found in the current task definition")
+                  end
+                ' > "${output_name}-task-definition.json"
+
+            local new_task_definition
+            new_task_definition="$(aws ecs register-task-definition \
+              --cli-input-json "file://${output_name}-task-definition.json" \
+              --query 'taskDefinition.taskDefinitionArn' \
+              --output text)"
+
+            echo "${output_name}=${new_task_definition}" >> "$GITHUB_OUTPUT"
+          }
+
+          register_task_definition \
+            "$BACKEND_ECS_SERVICE" \
+            "$BACKEND_CONTAINER_NAME" \
+            "$BACKEND_IMAGE" \
+            "backend"
+
+          register_task_definition \
+            "$FRONTEND_ECS_SERVICE" \
+            "$FRONTEND_CONTAINER_NAME" \
+            "$FRONTEND_IMAGE" \
+            "frontend"
+
+      - name: Deploy task definitions to ECS services
+        shell: bash
+        env:
+          BACKEND_TASK_DEFINITION: ${{ steps.task-definitions.outputs.backend }}
+          FRONTEND_TASK_DEFINITION: ${{ steps.task-definitions.outputs.frontend }}
+        run: |
+          set -euo pipefail
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$BACKEND_ECS_SERVICE" \
+            --task-definition "$BACKEND_TASK_DEFINITION" \
+            --query 'service.[serviceName,taskDefinition]' \
+            --output text
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$FRONTEND_ECS_SERVICE" \
+            --task-definition "$FRONTEND_TASK_DEFINITION" \
+            --query 'service.[serviceName,taskDefinition]' \
+            --output text
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_ECS_SERVICE" "$FRONTEND_ECS_SERVICE"
+
+      - name: Validate application through the ALB
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$ALB_DNS" ]]; then
+            echo "::error::Set the GitHub Actions repository variable ALB_DNS to the Application Load Balancer hostname."
+            exit 1
+          fi
+
+          validate_endpoint() {
+            local path="$1"
+            echo "Validating http://${ALB_DNS}${path}"
+            curl \
+              --fail \
+              --silent \
+              --show-error \
+              --retry 12 \
+              --retry-delay 10 \
+              --retry-all-errors \
+              --connect-timeout 10 \
+              --max-time 30 \
+              "http://${ALB_DNS}${path}" > /dev/null
+          }
+
+          validate_endpoint "/"
+          validate_endpoint "/api/health"
+          validate_endpoint "/api/tasks"
+
+      - name: Write deployment summary
+        if: success()
+        shell: bash
+        env:
+          FRONTEND_IMAGE: ${{ steps.images.outputs.frontend }}
+          BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
+        run: |
+          {
+            echo "## ECS deployment completed"
+            echo
+            echo "- Cluster: \`$ECS_CLUSTER\`"
+            echo "- Frontend service: \`$FRONTEND_ECS_SERVICE\`"
+            echo "- Frontend image: \`$FRONTEND_IMAGE\`"
+            echo "- Backend service: \`$BACKEND_ECS_SERVICE\`"
+            echo "- Backend image: \`$BACKEND_IMAGE\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- ALB validation: passed"
+          } >> "$GITHUB_STEP_SUMMARY"
+ 
