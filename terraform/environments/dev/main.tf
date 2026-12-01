@@ -104,3 +104,19 @@ module "vpc_endpoints" {
 
   private_route_table_ids = module.networking.private_route_table_ids
 }
+
+
+module "monitoring" {
+  source = "../../modules/monitoring"
+
+  project_name = var.project_name
+  environment  = var.environment
+
+  notification_email = var.notification_email
+
+  ecs_cluster_name = module.ecs.cluster_name
+
+  frontend_service_name = module.ecs.frontend_service_name
+
+  backend_service_name = module.ecs.backend_service_name
+}

@@ -21,3 +21,8 @@ variable "dynamodb_table_name" {
   type        = string
   default     = "devops-task-platform-dev"
 }
+
+variable "notification_email" {
+  description = "Email address for monitoring notifications"
+  type        = string
+}
