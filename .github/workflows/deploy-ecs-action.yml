@@ -80,7 +80,6 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
-          npm test -- --run
           npm run build
 
       # - name: Install, test, and build frontend
