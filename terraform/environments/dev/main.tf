@@ -111,6 +111,7 @@ module "monitoring" {
 
   project_name = var.project_name
   environment  = var.environment
+  aws_region   = var.aws_region
 
   notification_email = var.notification_email
 
@@ -119,4 +120,9 @@ module "monitoring" {
   frontend_service_name = module.ecs.frontend_service_name
 
   backend_service_name = module.ecs.backend_service_name
+  alb_arn_suffix       = module.alb.alb_arn_suffix
+
+  frontend_target_group_arn_suffix = module.alb.frontend_target_group_arn_suffix
+
+  backend_target_group_arn_suffix = module.alb.backend_target_group_arn_suffix
 }

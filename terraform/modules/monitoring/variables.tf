@@ -42,3 +42,8 @@ variable "backend_target_group_arn_suffix" {
   description = "Backend target group ARN suffix"
   type        = string
 }
+variable "aws_region" {
+  description = "AWS region for monitoring"
+  type        = string
+  default     = "ap-south-1"
+}
