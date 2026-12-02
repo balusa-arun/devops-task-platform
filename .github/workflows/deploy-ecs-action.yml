@@ -1,0 +1,242 @@
+# Drop-in alternative to deploy-ecs.yml.
+# IMPORTANT: Disable the original push-triggered workflow before enabling this
+# file alongside it, otherwise both workflows will deploy the same commit.
+name: Deploy application to Amazon ECS (action-based)
+
+on:
+  # push:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - "backend/**"
+  #     - "frontend/**"
+  #     - ".github/workflows/deploy-ecs-actions.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-ecs-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE_ARN: arn:aws:iam::400714277542:role/devops-task-platform-github-actions-role
+  ECS_CLUSTER: devops-task-platform-dev-cluster
+  FRONTEND_ECS_SERVICE: devops-task-platform-dev-frontend-service
+  BACKEND_ECS_SERVICE: devops-task-platform-dev-backend-service
+  FRONTEND_CONTAINER_NAME: frontend
+  BACKEND_CONTAINER_NAME: backend
+  FRONTEND_ECR_REPOSITORY: devops-task-platform-dev-frontend
+  BACKEND_ECR_REPOSITORY: devops-task-platform-dev-backend
+  ALB_DNS: ${{ secrets.ALB_DNS }}
+
+jobs:
+  test-build-deploy:
+    name: Test, build, and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      ecr-registry: ${{ steps.ecr-login.outputs.registry }}
+      frontend-image: ${{ steps.image-uris.outputs.frontend }}
+      backend-image: ${{ steps.image-uris.outputs.backend }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install and test backend
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt pytest
+          if find backend -type f \( -name "test_*.py" -o -name "*_test.py" \) -print -quit | grep -q .; then
+            python -m pytest backend
+          else
+            echo "No backend test files were found; dependency installation completed successfully."
+          fi
+
+      - name: Prepare backend wheelhouse
+        working-directory: backend
+        run: |
+          rm -rf wheels
+          python -m pip download --requirement requirements.txt --dest wheels
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install, test, and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test -- --run
+          npm run build
+
+      # - name: Install, test, and build frontend
+      #   working-directory: frontend
+      #   run: |
+      #     npm ci
+      #     if node -e "const p=require('./package.json'); process.exit(p.scripts?.test ? 0 : 1)"; then
+      #       test_script="$(node -p "require('./package.json').scripts.test")"
+      #       if [[ "$test_script" == *vitest* ]]; then
+      #         npm test -- --run
+      #       elif [[ "$test_script" == *react-scripts* ]]; then
+      #         CI=true npm test -- --watchAll=false
+      #       else
+      #         CI=true npm test
+      #       fi
+      #     else
+      #       echo "No frontend test script is defined; continuing with the production build."
+      #     fi
+      #     npm run build
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-devops-task-platform
+
+      - name: Sign in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Define immutable image URIs
+        id: image-uris
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          echo "frontend=${ECR_REGISTRY}/${FRONTEND_ECR_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "backend=${ECR_REGISTRY}/${BACKEND_ECR_REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.image-uris.outputs.backend }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.BACKEND_ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.image-uris.outputs.frontend }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.FRONTEND_ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      # The render action can read a task definition by ARN. Resolving the ARN
+      # from each service preserves the original workflow's behavior of cloning
+      # the revision that is currently deployed, rather than an arbitrary family revision.
+      - name: Resolve currently deployed task definitions
+        id: current-task-definitions
+        run: |
+          echo "backend=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$BACKEND_ECS_SERVICE" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+          echo "frontend=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$FRONTEND_ECS_SERVICE" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+
+      - name: Render backend task definition
+        id: backend-task-definition
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-arn: ${{ steps.current-task-definitions.outputs.backend }}
+          container-name: ${{ env.BACKEND_CONTAINER_NAME }}
+          image: ${{ steps.image-uris.outputs.backend }}
+
+      - name: Render frontend task definition
+        id: frontend-task-definition
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-arn: ${{ steps.current-task-definitions.outputs.frontend }}
+          container-name: ${{ env.FRONTEND_CONTAINER_NAME }}
+          image: ${{ steps.image-uris.outputs.frontend }}
+
+      - name: Deploy backend task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.backend-task-definition.outputs.task-definition }}
+          service: ${{ env.BACKEND_ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Deploy frontend task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.frontend-task-definition.outputs.task-definition }}
+          service: ${{ env.FRONTEND_ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+  smoke-test:
+    name: Validate ${{ matrix.endpoint.name }} through the ALB
+    needs: test-build-deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        endpoint:
+          - name: frontend
+            path: /
+          - name: backend health
+            path: /api/health
+          - name: backend tasks
+            path: /api/tasks
+
+    steps:
+      - name: Validate endpoint
+        env:
+          URL: http://${{ env.ALB_DNS }}${{ matrix.endpoint.path }}
+        run: >-
+          curl --fail --silent --show-error
+          --retry 12 --retry-delay 10 --retry-all-errors
+          --connect-timeout 10 --max-time 30
+          "$URL" > /dev/null
+
+  deployment-summary:
+    name: Write deployment summary
+    needs:
+      - test-build-deploy
+      - smoke-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write deployment summary
+        uses: actions/github-script@v7
+        env:
+          FRONTEND_IMAGE: ${{ needs.test-build-deploy.outputs.frontend-image }}
+          BACKEND_IMAGE: ${{ needs.test-build-deploy.outputs.backend-image }}
+        with:
+          script: |
+            await core.summary
+              .addHeading('ECS deployment completed')
+              .addList([
+                `Cluster: \`${process.env.ECS_CLUSTER}\``,
+                `Frontend service: \`${process.env.FRONTEND_ECS_SERVICE}\``,
+                `Frontend image: \`${process.env.FRONTEND_IMAGE}\``,
+                `Backend service: \`${process.env.BACKEND_ECS_SERVICE}\``,
+                `Backend image: \`${process.env.BACKEND_IMAGE}\``,
+                `Commit: \`${context.sha}\``,
+                'ALB validation: passed'
+              ])
+              .write()
