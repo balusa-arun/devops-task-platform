@@ -21,17 +21,13 @@ concurrency:
 env:
   AWS_REGION: ap-south-1
   AWS_ROLE_ARN: arn:aws:iam::400714277542:role/devops-task-platform-github-actions-role
-  ECS_CLUSTER: devops-task-platform-dev-cluster
-  FRONTEND_ECS_SERVICE: devops-task-platform-dev-frontend-service
-  BACKEND_ECS_SERVICE: devops-task-platform-dev-backend-service
+  ECS_CLUSTER: cloudtaskops-dev-cluster
+  FRONTEND_ECS_SERVICE: cloudtaskops-dev-frontend-service
+  BACKEND_ECS_SERVICE: cloudtaskops-dev-backend-service
   FRONTEND_CONTAINER_NAME: frontend
   BACKEND_CONTAINER_NAME: backend
-
-  FRONTEND_ECR_REPOSITORY: devops-task-platform-dev-frontend
-  BACKEND_ECR_REPOSITORY: devops-task-platform-dev-backend
-
-  # Create this Actions repository variable with the ALB hostname only,
-  # for example: devops-task-platform-dev-alb-123456.ap-south-1.elb.amazonaws.com
+  FRONTEND_ECR_REPOSITORY: cloudtaskops-dev-frontend
+  BACKEND_ECR_REPOSITORY: cloudtaskops-dev-backend
   ALB_DNS: ${{ secrets.ALB_DNS }}
 
 jobs:
