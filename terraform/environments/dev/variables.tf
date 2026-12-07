@@ -25,4 +25,5 @@ variable "dynamodb_table_name" {
 variable "notification_email" {
   description = "Email address for monitoring notifications"
   type        = string
+  default = "arun.balusa@gmail.com"
 }
