@@ -33,14 +33,14 @@ resource "aws_ecs_service" "frontend" {
   tags = {
     Name = "${var.project_name}-${var.environment}-frontend-service"
   }
-  deployment_circuit_breaker {
-  enable   = true
-  rollback = true
-  }
+#   deployment_circuit_breaker {
+#   enable   = true
+#   rollback = true
+#   }
 
-  lifecycle {
-    ignore_changes = [
-      task_definition
-    ]
-  }
+#   lifecycle {
+#     ignore_changes = [
+#       task_definition
+#     ]
+#   }
 }

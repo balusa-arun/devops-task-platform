@@ -54,8 +54,8 @@ module "ecs" {
   execution_role_arn    = module.iam.ecs_execution_role_arn
   backend_task_role_arn = module.iam.backend_task_role_arn
 
-  frontend_image = "${module.ecr.frontend_repository_url}:v2"
-  backend_image  = "${module.ecr.backend_repository_url}:v2"
+  frontend_image = "${module.ecr.frontend_repository_url}:v1"
+  backend_image  = "${module.ecr.backend_repository_url}:v1"
 
   dynamodb_table_name = var.dynamodb_table_name
   private_subnet_ids  = module.networking.private_subnet_ids
